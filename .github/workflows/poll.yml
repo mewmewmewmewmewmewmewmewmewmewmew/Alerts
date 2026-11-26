@@ -1,11 +1,17 @@
 name: Poll Tonamel
 
-# Replaces Distill: runs a real browser on a schedule and posts each store's
-# events to the Worker. Free on GitHub-hosted runners for public repos.
+# Replaces Distill: runs a real browser and posts each store's events to the
+# Worker. Free on GitHub-hosted runners for public repos.
+#
+# The Worker's Cloudflare cron starts this every 30 minutes (:10 and :40 UTC)
+# through the API — see startTonamelPoll in src/index.js. The schedule below
+# is only a fallback for when that isn't set up: on a free public repo GitHub
+# drops most scheduled runs (it managed ~3 a day of the 48 asked for), and it
+# switches schedules off entirely after 60 days without a commit.
 on:
   schedule:
-    - cron: "*/30 * * * *" # every 30 minutes (UTC)
-  workflow_dispatch: {} # lets you run it on demand from the Actions tab
+    - cron: "*/30 * * * *" # fallback only — see above
+  workflow_dispatch: {} # how the Worker starts it; also the Run workflow button
 
 concurrency:
   group: poll-tonamel

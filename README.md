@@ -13,21 +13,30 @@ and each tab has its own rules, colours and keywords.
 ## How it works
 
 ```
-GitHub Actions (every 30 min)          Cloudflare Worker              LINE
-  Playwright opens each store   ──▶   dedupe vs. seen        ──push──▶ group
-  page, captures its events            filter by rules                  ▲
-                                       store for the board              │
-Cloudflare Cron (every 5 min)               │                           │
-  Worker calls the X API        ──────▶ dedupe vs. since_id ────push────┘
-                                            │
-                                       /events      ← board, both tabs
-                                       /line        ← paste a link in chat to pin
+Cloudflare Cron (every 5 min)
+  │
+  ├─ at :10 and :40 ──▶ GitHub Actions             Cloudflare Worker            LINE
+  │                     Playwright opens each ──▶  dedupe vs. seen     ──push──▶ group
+  │                     store page, captures       filter by rules               ▲
+  │                     its events                 store for the board           │
+  │                                                     │                        │
+  └─ every run: Worker calls the X API ──────────▶ dedupe vs. since_id ──push────┘
+                                                        │
+                                                   /events  ← board, both tabs
+                                                   /line    ← paste a link in chat to pin
 ```
 
 Tonamel needs a real browser (its API refuses non-browser callers), so that
-half runs from GitHub Actions. X is a plain authenticated HTTPS call, so the
-Worker does it itself on a **Cloudflare Cron Trigger** — which also fires on
-time, where GitHub deprioritises scheduled runs and can drift by hours.
+half runs on GitHub Actions. X is a plain authenticated HTTPS call, so the
+Worker does it itself on a **Cloudflare Cron Trigger**.
+
+The same cron also **starts the Tonamel workflow** every 30 minutes, through
+GitHub's API. GitHub's own `schedule:` can't be relied on here: on a free
+public repo it runs scheduled jobs only when it has spare capacity, and in
+practice managed about **3 runs a day of the 48 asked for**, 6–12 hours apart.
+It also switches schedules off after 60 days without a commit. A run started
+through the API is queued at once. The workflow keeps its schedule as a
+fallback, so polling carries on (slowly) if the token is missing or expires.
 
 Nothing runs on your machine and nothing needs a subscription: the Worker runs
 on Cloudflare's free tier, and Actions is free and unmetered **for public
@@ -41,7 +50,7 @@ which every run fails with no runner until the 1st of the next month.
 | ------------------------ | ------------------------------------------------------ |
 | `scripts/poll.mjs`       | The poller — opens each store, extracts events, posts   |
 | `scripts/stores.json`    | Which stores to watch                                   |
-| `.github/workflows/poll.yml` | Schedule (every 30 min) + manual **Run workflow**   |
+| `.github/workflows/poll.yml` | The poll job — started by the Worker every 30 min, schedule as fallback |
 | `src/index.js`           | The Worker — dedupe, filter, LINE push, both board tabs   |
 | `config.json`            | Committed filter rules, both tabs (overridable in the UI) |
 | `wrangler.toml`          | Worker config + KV binding                               |
@@ -138,7 +147,9 @@ sideways rather than dropping columns — drag to reach Store, Spots and Entry �
   first and passed-over events last.
 - **Entry 〆** shows when registration closes — pink within 3 days, **red once
   it has passed**.
-- **Spots** shows entrants/capacity, refreshed every poll.
+- **Spots** shows entrants/capacity, refreshed at most hourly per store (see
+  [the KV write budget](#the-kv-write-budget)). New events, dates and
+  deadlines update on the next poll.
 - **📌 Pinned** rows come from the LINE chat (below).
 - **Colour swatches** at the top are one per filter rule, all on by default —
   click one to hide that rule's events. The choice is remembered per browser.
@@ -228,27 +239,46 @@ reappears in a later capture would otherwise look new and churn the list.
 
 ## The KV write budget
 
-The free plan allows **1,000 KV writes a day**, reset at 00:00 UTC, and that is
-the scarcest resource here — scarcer than storage, CPU or the X API. Exhausting
+The free plan allows **1,000 KV writes a day** for the whole Cloudflare
+account (every namespace shares it), reset at 00:00 UTC, and that is the
+scarcest resource here — scarcer than storage, CPU or the X API. Exhausting
 it makes every write fail at once: checkmarks return 503, and the capture
 webhook answers non-200 so the Actions run goes red. If several things break
-together late in the UTC day, check this first.
+together late in the UTC day, check this first. Cloudflare emails a warning at
+50%.
 
-Current steady cost is about **140 writes/day**, leaving ~860 for marks and
-filter edits:
+The rule that keeps it affordable at 48 polls a day: **a poll that finds
+nothing new writes nothing.** An idle day costs about **30 writes**, and
+anything above that is something real happening:
 
 | Source | Writes/day | Note |
 | ------ | ---------- | ---- |
-| X cron (idle) | ~48 | diag only; the cursor is written **only when it moves** |
-| Tonamel polls | ~70 | 5 stores × 2 keys × ~7 runs |
-| Tonamel diag | ~20 | identical consecutive decisions are collapsed |
+| Tonamel diag (idle) | ~28 | 7 stores × ~4 — an identical "No new" is rewritten at most every 6 h |
+| X cron + Tonamel trigger (idle) | ~4 each | the same 6-hour collapse |
+| A store's event list | 0 idle | written only when the board would show something different |
+| …entrant counts moving | ≤ 24 per store | spots-only changes written at most hourly |
+| …a new event, date or deadline | 1 each | written on the next poll |
+| A LINE alert | ~2 | the seen-set and its diag entry |
 | A checkmark | 1 | coalesced, so cycling a cell is one write, not five |
 
-Two rules keep it there, and both matter: `logDecision` does not rewrite an
-identical message for the same source within 30 minutes, and the X cron does
-not rewrite `x::since::<handle>` when it hasn't changed. Before those, an idle
-day cost **681 writes** — 288 of them the X cron restating that nothing had
-happened — so ordinary use tipped it over the limit.
+Rules that keep it there, all of which matter:
+
+- `upsertStoreEvents` compares the capture with what is stored and skips the
+  write when nothing the board shows has changed. It used to rewrite every
+  store on every poll to bump a `lastSeen` nothing read.
+- Entrant counts move all day on an open event, so a spots-only change is
+  written at most once an hour per store (tracked in the value's KV metadata).
+  The latest count is never lost — the next capture carries it.
+- `logDecision` does not rewrite an identical message for the same source
+  within 6 hours, so an idle source's time on `/health` can be up to 6 hours
+  old. Anything different is written at once.
+- The X cron does not rewrite `x::since::<handle>` when it hasn't moved.
+- There is no capture lock. Distill needed one; the poller posts one store at
+  a time and the workflow never overlaps itself.
+
+Before these, an idle day at a 30-minute cadence would have cost about
+**900 writes** from Tonamel alone (7 stores × 3 writes × 48 runs, less a few
+collapsed diag lines) — over the limit once the rest of the account is added.
 
 ## Diagnostics (`/health`)
 
@@ -259,6 +289,9 @@ look when an alert didn't arrive. X decisions appear there too, under
 `BOARD_PIN` is set):
 
 - `GET /x/poll` runs the X watch immediately instead of waiting for the cron.
+- `GET /tonamel/poll` starts the Tonamel workflow now and returns GitHub's
+  answer — `{"ok":true}` means the token works. Its outcome also appears on
+  `/health` as `Tonamel trigger`.
 - `GET /line/test` pushes a test message, to separate "LINE is broken" from
   "nothing matched yet". It spends real quota — and a group push costs one
   message per member — so it is capped at 8/day with a 60-second cooldown.
@@ -286,9 +319,22 @@ Git). Secrets live in **Worker → Settings → Variables and Secrets**:
 | `GROUP_ID` | LINE group/user id to push to |
 | `LINE_CHANNEL_SECRET` | verifies `/line` webhook signatures (chat pinning) |
 | `X_BEARER_TOKEN` | X API v2 bearer token — powers the X tab; unset = tab idle |
+| `GH_DISPATCH_TOKEN` | starts the Tonamel poll every 30 min; unset = GitHub's own (sparse) schedule |
 | `BOARD_PIN` | *optional* — required to change marks, filters or pins |
 
 The poller needs one repo secret, `WEBHOOK_URL`, pointing at the Worker.
+
+### Setting up `GH_DISPATCH_TOKEN`
+
+1. GitHub → your avatar → Settings → Developer settings → Personal access
+   tokens → **Fine-grained tokens** → Generate new token.
+2. Repository access: **Only select repositories** → this repo.
+3. Permissions → Repository permissions → **Actions: Read and write**.
+   Nothing else; Metadata (read) is added automatically.
+4. Pick the longest expiry you're comfortable with. When it lapses, polling
+   falls back to GitHub's schedule and `/health` shows `Start failed (401)`.
+5. Save it as the `GH_DISPATCH_TOKEN` secret on the Worker, then open
+   `/tonamel/poll` to check — `{"ok":true}` and a new run in the Actions tab.
 
 When `BOARD_PIN` is set, the first save of a session returns 401 and the board
 reveals a **PIN field above the filter drawer**; enter it once and it is

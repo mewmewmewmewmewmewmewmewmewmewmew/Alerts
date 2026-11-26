@@ -21,6 +21,8 @@ id = "043a700a0872448c9d0e03c7cc016196"
 # where GitHub deprioritises scheduled runs and drifts by hours.
 # Costs nothing when the account is quiet: reads are billed per post returned,
 # and since_id means a poll with no new posts returns none.
+# The same cron also starts the Tonamel workflow on GitHub at :10 and :40,
+# because GitHub's own schedule drops most runs (needs GH_DISPATCH_TOKEN).
 [triggers]
 crons = ["*/5 * * * *"]
 
@@ -30,4 +32,6 @@ crons = ["*/5 * * * *"]
 #   GROUP_ID             LINE group/user id to push to
 #   LINE_CHANNEL_SECRET  verifies /line webhook signatures (chat pinning)
 #   X_BEARER_TOKEN       X API v2 bearer token (the X tab; unset = tab idle)
+#   GH_DISPATCH_TOKEN    GitHub fine-grained token, this repo only, Actions:
+#                        read and write — starts the Tonamel poll every 30 min
 #   BOARD_PIN            optional — required to change marks, filters or pins

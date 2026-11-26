@@ -15,12 +15,18 @@
  *   /events/remove  → drop a chat-pinned link
  *   /line           → LINE webhook: paste a link in chat to pin it
  *   /health         → recent decisions (why an alert did or didn't fire)
+ *   /x/poll         → run the X watch now
+ *   /tonamel/poll   → start the Tonamel poll workflow now
+ *   /line/test      → push a test LINE message
  *
  * Bindings / secrets (set in Cloudflare, NOT in the repo):
  *   env.MEW_STATE           — KV namespace (state, events, marks, filters)
  *   env.LINE_TOKEN          — LINE Messaging API channel access token
  *   env.GROUP_ID            — LINE group/user id to push to
  *   env.LINE_CHANNEL_SECRET — verifies LINE webhook signatures
+ *   env.X_BEARER_TOKEN      — X API bearer token (the X tab)
+ *   env.GH_DISPATCH_TOKEN   — GitHub token that starts the Tonamel poll
+ *   env.BOARD_PIN           — optional; gates marks, filters and pins
  *
  * config.json holds the committed filter rules; saving from the board writes
  * an override into KV that takes precedence (no redeploy needed).
@@ -35,9 +41,26 @@ const LINK_DELIM = " ||| "; // separates title and url in a linked capture
 const LINKED_PREFIX = "linked::";
 const DIAG_KEY = "diag::recent"; // ring buffer of recent webhook decisions
 // Repeats of an identical decision inside this window are not re-written.
-// KV gives 1,000 writes/day on the free plan; without this the idle X cron
-// spends a third of them restating "no new matches".
-const DIAG_REPEAT_MS = 30 * 60 * 1000;
+// KV gives 1,000 writes/day on the free plan, shared across the account. Six
+// hours rather than thirty minutes because the Tonamel poll now runs every 30
+// minutes too: at the old window every store re-logged "No new" on every run,
+// ~340 writes a day across seven stores saying nothing happened. An idle
+// source therefore shows a timestamp up to six hours old on /health; anything
+// that changes is written immediately because its message differs.
+const DIAG_REPEAT_MS = 6 * 60 * 60 * 1000;
+
+// ── Tonamel poll trigger ────────────────────────────────────────────────────
+// GitHub's own `schedule:` drops most runs on a free public repo (it was
+// managing ~3 a day against 48 asked for), so the Worker's cron starts the
+// workflow itself through the API. A workflow_dispatch is queued at once and
+// isn't subject to that best-effort scheduling.
+const GH_REPO = "mewmewmewmewmewmewmewmewmewmewmew/Alerts";
+const GH_WORKFLOW = "poll.yml";
+const GH_REF = "main";
+// Fire at :10 and :40 — the */5 cron hits both, and they sit away from the
+// top-of-the-hour rush when GitHub's runners are busiest.
+const TONAMEL_EVERY_MIN = 30;
+const TONAMEL_AT_MIN = 10;
 
 // ── X (Twitter) watch ───────────────────────────────────────────────────────
 const X_CONFIG_KEY = "config::x";
@@ -74,6 +97,12 @@ export default {
       if (!pinOk(request, env, url)) return json({ error: "pin" }, 401);
       return json(await pollX(env));
     }
+    // Start the Tonamel poll now — also the quickest way to check that
+    // GH_DISPATCH_TOKEN works, since it returns GitHub's answer directly.
+    if (url.pathname === "/tonamel/poll") {
+      if (!pinOk(request, env, url)) return json({ error: "pin" }, 401);
+      return json(await startTonamelPoll(env));
+    }
     // Push a test message, to prove the LINE half works without waiting for a
     // real alert. Costs quota, so it is budgeted (see handleLineTest).
     if (url.pathname === "/line/test") {
@@ -98,14 +127,64 @@ export default {
     return handleWebhook(request, env);
   },
 
-  // Cron Trigger (see wrangler.toml). X is a plain authenticated HTTPS call,
-  // so unlike Tonamel it needs no browser and can run here — which also means
-  // it runs on Cloudflare's schedule rather than GitHub's, where scheduled
-  // runs get deprioritised and drift by hours.
+  // Cron Trigger (see wrangler.toml), every 5 minutes. X is a plain
+  // authenticated HTTPS call, so it runs here directly. Tonamel needs a real
+  // browser, so every 30 minutes this asks GitHub to start that workflow —
+  // Cloudflare fires on time, where GitHub's own schedule drops most runs.
   async scheduled(controller, env, ctx) {
     ctx.waitUntil(pollX(env));
+    const minute = new Date(controller.scheduledTime).getUTCMinutes();
+    if (minute % TONAMEL_EVERY_MIN === TONAMEL_AT_MIN) ctx.waitUntil(startTonamelPoll(env));
   },
 };
+
+// ════════════════════════════════════════════════════════════════════════════
+// Tonamel poll trigger (Worker cron → GitHub Actions)
+// ════════════════════════════════════════════════════════════════════════════
+/**
+ * Ask GitHub to run .github/workflows/poll.yml on main. Needs a fine-grained
+ * token scoped to this repo with Actions: read and write, saved as the
+ * GH_DISPATCH_TOKEN secret. Without it this does nothing and polling falls
+ * back to the workflow's own (unreliable) schedule.
+ *
+ * Costs no KV writes when it works: the outcome goes to /health, where a
+ * repeated identical message is collapsed (see DIAG_REPEAT_MS).
+ */
+async function startTonamelPoll(env) {
+  const result = await dispatchWorkflow(env);
+  let msg;
+  if (result.skipped) msg = result.skipped + " — relying on GitHub's own schedule";
+  else if (result.ok) msg = "Started the poll";
+  else msg = "Start failed (" + result.status + "): " + result.detail;
+  await logDecision(env, "Tonamel trigger", msg);
+  return result;
+}
+
+async function dispatchWorkflow(env) {
+  if (!env.GH_DISPATCH_TOKEN) return { ok: false, skipped: "GH_DISPATCH_TOKEN not set" };
+  const url = "https://api.github.com/repos/" + GH_REPO + "/actions/workflows/" + GH_WORKFLOW + "/dispatches";
+  let resp;
+  try {
+    resp = await fetch(url, {
+      method: "POST",
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: "Bearer " + env.GH_DISPATCH_TOKEN,
+        "content-type": "application/json",
+        // GitHub rejects API calls that carry no User-Agent.
+        "user-agent": "mew-alerts/1.0",
+        "x-github-api-version": "2022-11-28",
+      },
+      body: JSON.stringify({ ref: GH_REF }),
+    });
+  } catch (err) {
+    return { ok: false, status: 0, detail: "network: " + String(err).slice(0, 150) };
+  }
+  // 204 historically; newer API versions may answer 200 with run details.
+  if (resp.status >= 200 && resp.status < 300) return { ok: true, status: resp.status };
+  const body = (await resp.text()).slice(0, 200);
+  return { ok: false, status: resp.status, detail: body };
+}
 
 // ════════════════════════════════════════════════════════════════════════════
 // Webhook (Distill → LINE)
@@ -380,13 +459,11 @@ function dedupeByUrl(items) {
 }
 
 async function handleLinkedWebhook(env, name, body, cfg) {
-  // Best-effort concurrency guard: Distill sometimes posts the same check
-  // twice within a second; both could read the seen-set before either writes
-  // it and double-send. Skipped posts lose nothing — unseen events are caught
-  // on the next check. (KV TTL minimum is 60s.)
-  const lockKey = "lock::" + name;
-  if (await env.MEW_STATE.get(lockKey)) return text("Busy");
-  await env.MEW_STATE.put(lockKey, "1", { expirationTtl: 60 });
+  // No concurrency lock. There used to be one, because Distill could post the
+  // same check twice within a second, but it cost a KV write per store per
+  // run. The poller never overlaps itself: it posts one store at a time and
+  // waits for each reply, and the workflow's concurrency group runs one poll
+  // at a time.
 
   // Some pages render the list more than once (responsive/duplicate DOM), so
   // dedupe by URL before doing anything else.
@@ -937,35 +1014,57 @@ const MARKS_KEY = "events::marks";
 // these); the binding constraint is that the Worker re-parses the whole blob
 // on every poll, and free-tier Workers get 10ms CPU — ~1500 records is ~4ms.
 const EVENT_CAP = 1500; // { [eventUrl]: {K: bool, R: bool} } — shared entered-state
+// Entrant counts move all day while an event is open, so a spots-only change
+// is written at most this often per store. Anything else (a new event, a
+// moved date or deadline, a re-match after a filter edit) is written at once.
+const SPOTS_REFRESH_MS = 60 * 60 * 1000;
 
+/**
+ * Merge a capture into the store's board list, writing only if the board would
+ * show something different. With polls every 30 minutes, rewriting the list on
+ * every run (as this used to, to bump a lastSeen nothing read) cost a write
+ * per store per run — ~340 a day across seven stores while nothing happened.
+ */
 async function upsertStoreEvents(env, name, items, matchingUrls) {
   try {
     const key = EVENTS_STORE_PREFIX + name;
+    const stored = await env.MEW_STATE.getWithMetadata(key);
     let list = [];
-    try { list = JSON.parse((await env.MEW_STATE.get(key)) || "[]"); } catch (e) { list = []; }
+    try { list = JSON.parse(stored.value || "[]"); } catch (e) { list = []; }
+    const savedAt = (stored.metadata && Number(stored.metadata.savedAt)) || 0;
     const byUrl = new Map(list.map((e) => [e.url, e]));
     const now = new Date().toISOString();
+    let changed = false;     // something the board shows, other than spots
+    let spotsMoved = false;
+    const set = (rec, field, value) => {
+      if (rec[field] !== value) { rec[field] = value; changed = true; }
+    };
     for (const it of items) {
       const prev = byUrl.get(it.url);
+      const matched = matchingUrls.has(it.url);
       if (prev) {
-        prev.title = it.title;
-        if (it.date) prev.date = it.date;
-        if (it.deadline) prev.deadline = it.deadline;
-        if (it.spots) prev.spots = it.spots; // fill/capacity changes over time
-        if (it.entry) prev.entry = it.entry;
-        prev.lastSeen = now;
-        prev.matched = matchingUrls.has(it.url);
+        set(prev, "title", it.title);
+        if (it.date) set(prev, "date", it.date);
+        if (it.deadline) set(prev, "deadline", it.deadline);
+        if (it.entry) set(prev, "entry", it.entry);
+        set(prev, "matched", matched);
+        if (it.spots && prev.spots !== it.spots) { prev.spots = it.spots; spotsMoved = true; }
       } else {
         byUrl.set(it.url, {
           title: it.title, url: it.url, date: it.date || "",
           deadline: it.deadline || "", spots: it.spots || "", entry: it.entry || "",
-          firstSeen: now, lastSeen: now, matched: matchingUrls.has(it.url),
+          firstSeen: now, matched,
         });
+        changed = true;
       }
     }
+    const spotsDue = spotsMoved && Date.now() - savedAt >= SPOTS_REFRESH_MS;
+    // A held-back spots change isn't lost: the next capture carries the latest
+    // count, and the first write after the hour stores it.
+    if (!changed && !spotsDue) return;
     let out = Array.from(byUrl.values());
     if (out.length > EVENT_CAP) out = await trimEvents(env, out);
-    await env.MEW_STATE.put(key, JSON.stringify(out));
+    await env.MEW_STATE.put(key, JSON.stringify(out), { metadata: { savedAt: Date.now() } });
   } catch (err) {
     console.log("upsertStoreEvents error: " + err);
   }
